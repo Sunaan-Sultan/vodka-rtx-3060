@@ -281,6 +281,13 @@ pub(crate) fn asked_xess_multiplier() -> u32 {
     if (1..=3).contains(&generated) { generated + 1 } else { 0 }
 }
 
+/// Frames generated per title frame requested via `settings.ini` (`0..=3`,
+/// where 1 = 2x, 2 = 3x, 3 = 4x). Available during world load before the
+/// first presented frame so VRAM placement can reserve FG headroom up front.
+pub(crate) fn asked_generated_each() -> u32 {
+    ASKED.load(Relaxed)
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {

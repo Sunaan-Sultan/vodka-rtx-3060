@@ -129,9 +129,11 @@ impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] (or [`RESERVE_LEAST_6GB`] on
+    /// 6 GB cards) and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        let least = if self.budget < TIGHT_6GB_UNDER { RESERVE_LEAST_6GB } else { RESERVE_LEAST };
+        (self.budget / 16).clamp(least, RESERVE_MOST)
     }
 }
 
@@ -143,7 +145,11 @@ impl Figures {
 const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
+/// Smaller idle texture-heap reserve on 6 GB cards (+128 MiB active VRAM).
+const RESERVE_LEAST_6GB: u64 = 128 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
+/// Budgets below 6.5 GiB identify 6 GB class GPUs (e.g. RTX 3060 Laptop).
+const TIGHT_6GB_UNDER: u64 = 6_500 << 20;
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -511,45 +517,72 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
+    if bytes > placement_room_since(f, look.placed, upscaler_room_bytes()) {
         return false;
     }
     look.placed += bytes;
     true
 }
 
-fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
-    placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
+fn placement_room_since(f: Figures, placed: u64, upscaler_room: u64) -> u64 {
+    placement_cap(f.budget, upscaler_room).saturating_sub(f.used.saturating_add(placed))
 }
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
-/// Reconstruction or frame generation, past the fifth: their own targets
+/// Reconstruction or 2x frame generation, past the fifth: their own targets
 /// and input copies, and what NGX and Streamline make for themselves, which
-/// no pool names. An estimate, not a measurement: at a 1440p render the
-/// guides are about 100 MB and frame generation's input copies 30 to 45 MB
-/// a frame held, and the runtimes' own share is not reported.
+/// no pool names. Multi-frame generation (3x/4x) holds extra history and
+/// swapchain buffers, so it reserves proportionally more headroom.
 const UPSCALER_ROOM: u64 = 512 << 20;
+const UPSCALER_ROOM_3X: u64 = 768 << 20;
+const UPSCALER_ROOM_4X: u64 = 896 << 20;
+const UPSCALER_ROOM_RR_EXTRA: u64 = 128 << 20;
 
-/// The use the copies placed on the card may bring the card's to: four
-/// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
-/// [`SHARE_UNDER`] with Ray Reconstruction or frame generation on. A copy
-/// past it is placed in the PC's memory, which costs reads over the bus;
-/// past the budget the system pages and the device is removed.
-fn placement_cap(budget: u64, upscaler: bool) -> u64 {
-    let cap = budget / 10 * 8;
-    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+/// Computes the VRAM headroom to reserve for Ray Reconstruction and/or
+/// Frame Generation (`generated_each`: 0 = off, 1 = 2x, 2 = 3x, 3 = 4x).
+fn upscaler_room_for(rr: bool, generated_each: u32) -> u64 {
+    let fg = match generated_each {
+        0 => 0,
+        1 => UPSCALER_ROOM,
+        2 => UPSCALER_ROOM_3X,
+        _ => UPSCALER_ROOM_4X,
+    };
+    if fg > 0 {
+        fg + if rr { UPSCALER_ROOM_RR_EXTRA } else { 0 }
+    } else if rr {
+        UPSCALER_ROOM
+    } else {
+        0
+    }
 }
 
-/// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
-fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+/// The use the copies placed on the card may bring the card's to: four
+/// fifths of the budget (three quarters on 6 GB cards), less `upscaler_room`
+/// on a card under [`SHARE_UNDER`]. A copy past it is placed in the PC's
+/// memory, which costs reads over the bus; past the budget the system pages
+/// and the device is removed.
+fn placement_cap(budget: u64, upscaler_room: u64) -> u64 {
+    let cap = if budget < TIGHT_6GB_UNDER { budget / 4 * 3 } else { budget / 10 * 8 };
+    if upscaler_room > 0 && budget < SHARE_UNDER {
+        cap.saturating_sub(upscaler_room)
+    } else {
+        cap
+    }
+}
+
+/// VRAM headroom to reserve for Ray Reconstruction or frame generation,
+/// checking both active and requested FG multipliers so world-load
+/// placements reserve room before the first frame presents.
+fn upscaler_room_bytes() -> u64 {
+    let rr = crate::rr::ready();
+    let generated = crate::dlssfg::generated_each().max(crate::dlssfg::asked_generated_each());
+    upscaler_room_for(rr, generated)
 }
 
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_room_bytes()))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -581,6 +614,15 @@ pub(crate) fn tight_budget() -> bool {
     match TIGHT.get() {
         Some(&tight) => tight,
         None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
+}
+
+/// Whether the card's budget is under [`TIGHT_6GB_UNDER`] (e.g. 6 GB RTX 3060 Laptop).
+pub(crate) fn six_gb_budget() -> bool {
+    static SIX_GB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match SIX_GB.get() {
+        Some(&six) => six,
+        None => figures().is_some_and(|f| *SIX_GB.get_or_init(|| f.budget < TIGHT_6GB_UNDER)),
     }
 }
 
@@ -681,24 +723,24 @@ mod tests {
 
     #[test]
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
-        let plain = placement_cap(EIGHT_GB_BUDGET, false);
-        let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
+        let plain = placement_cap(EIGHT_GB_BUDGET, 0);
+        let upscaled = placement_cap(EIGHT_GB_BUDGET, UPSCALER_ROOM);
         assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8, "with neither on, as before");
         assert_eq!(plain - upscaled, UPSCALER_ROOM);
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
-        assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
-        assert_eq!(placement_room_since(f, 0, false), plain - 4 * GIB);
+        assert_eq!(placement_room_since(f, 0, UPSCALER_ROOM), upscaled - 4 * GIB);
+        assert_eq!(placement_room_since(f, 0, 0), plain - 4 * GIB);
         // A placement that fits under four fifths but eats the upscaler's room is refused.
         let f = Figures { used: upscaled, ..f };
-        assert_eq!(placement_room_since(f, 0, true), 0);
-        assert!(placement_room_since(f, 0, false) >= UPSCALER_ROOM);
+        assert_eq!(placement_room_since(f, 0, UPSCALER_ROOM), 0);
+        assert!(placement_room_since(f, 0, 0) >= UPSCALER_ROOM);
     }
 
     #[test]
     fn cards_with_room_place_as_before_with_the_upscaler_on() {
         for budget in [SHARE_UNDER, 15 * GIB, 16 * GIB, 22 * GIB, 24 * GIB] {
-            assert_eq!(placement_cap(budget, true), budget / 10 * 8, "budget {} MB", budget >> 20);
-            assert_eq!(placement_cap(budget, false), budget / 10 * 8);
+            assert_eq!(placement_cap(budget, UPSCALER_ROOM_4X), budget / 10 * 8, "budget {} MB", budget >> 20);
+            assert_eq!(placement_cap(budget, 0), budget / 10 * 8);
         }
     }
 
@@ -800,5 +842,17 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn six_gb_card_uses_tighter_margin_reserve_and_mfg_headroom() {
+        const SIX_GB_BUDGET: u64 = 52 * GIB / 10;
+        let f = Figures { budget: SIX_GB_BUDGET, system: SIX_GB_BUDGET, used: 0 };
+        assert_eq!(f.target(), SIX_GB_BUDGET - (SIX_GB_BUDGET / 32).max(MARGIN_LEAST));
+        assert!(f.reserve() >= RESERVE_LEAST_6GB);
+        let cap_plain = placement_cap(SIX_GB_BUDGET, 0);
+        let cap_4x = placement_cap(SIX_GB_BUDGET, upscaler_room_for(false, 3));
+        assert_eq!(cap_plain, SIX_GB_BUDGET / 4 * 3);
+        assert_eq!(cap_plain - cap_4x, UPSCALER_ROOM_4X);
     }
 }

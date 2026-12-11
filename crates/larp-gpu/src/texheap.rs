@@ -95,9 +95,10 @@ fn allocator_flags() -> u32 {
 
 // Larger blocks amortize driver heap creation across bursts of streaming.
 // The two busiest non-target pools each use half of this size. Keep small
-// blocks for constrained cards and respect the launcher's VRAM limit.
+// blocks for constrained cards (16 MiB on 6 GB class cards to curb slack).
 const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
+const BLOCK_6GB: u64 = 16 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
 
 fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
@@ -111,6 +112,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
             BLOCK_STREAMING
         }
+        Some(f) if f.budget < (6_500 << 20) => BLOCK_6GB,
         Some(_) => BLOCK_COMPACT,
         None => BLOCK,
     }
@@ -497,13 +499,13 @@ mod tests {
         let small = card(5 << 30, 0);
         let roomy = card(7 << 30, 1 << 30);
         assert_eq!(select_block_size(None, None), BLOCK);
-        assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, small), BLOCK_6GB);
         assert_eq!(select_block_size(None, roomy), BLOCK_STREAMING);
         assert_eq!(select_block_size(None, card(7 << 30, 3 << 30)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(6 << 30, 8 << 30)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(6 << 30, 8 << 30)), BLOCK_6GB);
         assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);
-        assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some("7"), small), BLOCK_6GB);
         assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
     }
 }

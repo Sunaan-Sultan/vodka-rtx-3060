@@ -5980,12 +5980,115 @@ impl Drop for MmcssGuard {
     }
 }
 
+/// Returns CPU Set IDs of the highest-efficiency-class (P-core) logical
+/// processors on hybrid CPUs (e.g. Intel 12th+ Gen 4P+8E). Returns an empty
+/// slice on homogeneous CPUs so nothing is constrained.
+fn hybrid_pcore_cpu_set_ids() -> &'static [u32] {
+    static IDS: OnceLock<Vec<u32>> = OnceLock::new();
+    IDS.get_or_init(|| {
+        if on_wine() {
+            return Vec::new();
+        }
+        use windows_sys::Win32::System::SystemInformation::{
+            GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+        };
+        let mut needed = 0u32;
+        // SAFETY: first call queries required buffer size in bytes.
+        unsafe {
+            GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut needed, std::ptr::null_mut(), 0);
+        }
+        if needed == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let mut returned = 0u32;
+        // SAFETY: `buf` is sized to `needed` bytes as requested above.
+        let ok = unsafe {
+            GetSystemCpuSetInformation(
+                buf.as_mut_ptr().cast::<SYSTEM_CPU_SET_INFORMATION>(),
+                needed,
+                &mut returned,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok == 0 || returned == 0 {
+            return Vec::new();
+        }
+        let mut entries = Vec::new();
+        let mut offset = 0usize;
+        let limit = (returned as usize).min(buf.len());
+        while offset + std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>() <= limit {
+            // SAFETY: unaligned read within `buf[..limit]` validated by `Size`.
+            let info = unsafe {
+                std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<SYSTEM_CPU_SET_INFORMATION>())
+            };
+            let size = info.Size as usize;
+            if size == 0 || offset + size > limit {
+                break;
+            }
+            if info.Type == 0 {
+                // SAFETY: `Type == 0` selects the `CpuSet` union variant.
+                let cs = unsafe { info.Anonymous.CpuSet };
+                entries.push((cs.Id, cs.EfficiencyClass));
+            }
+            offset += size;
+        }
+        let Some(min_eff) = entries.iter().map(|&(_, e)| e).min() else {
+            return Vec::new();
+        };
+        let Some(max_eff) = entries.iter().map(|&(_, e)| e).max() else {
+            return Vec::new();
+        };
+        if min_eff == max_eff {
+            // Homogeneous CPU: no P/E split.
+            return Vec::new();
+        }
+        let pcores: Vec<u32> = entries
+            .into_iter()
+            .filter_map(|(id, eff)| (eff == max_eff).then_some(id))
+            .collect();
+        tracing::info!(
+            pcore_threads = pcores.len(),
+            min_efficiency = min_eff,
+            max_efficiency = max_eff,
+            "hybrid CPU detected: pinning latency-critical GPU threads to P-cores (LARP_PCORE_AFFINITY=0 to disable)"
+        );
+        pcores
+    })
+}
+
+/// Soft-pins the current thread to P-core CPU sets on hybrid CPUs unless
+/// `LARP_PCORE_AFFINITY=0`.
+fn pin_current_thread_to_pcores() {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_PCORE_AFFINITY").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "OFF" | "FALSE")
+        )
+    });
+    if !enabled {
+        return;
+    }
+    let ids = hybrid_pcore_cpu_set_ids();
+    if ids.is_empty() {
+        return;
+    }
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    // SAFETY: `ids` is a valid slice of CPU set IDs returned by Windows.
+    unsafe {
+        let _ = SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), ids.len() as u32);
+    }
+}
+
 /// Elevates the current worker thread (`larp-relay` / `larp-land`): defaults
 /// to `THREAD_PRIORITY_ABOVE_NORMAL` on all CPUs to avoid Windows MMCSS
 /// real-time priority inversions (especially on hybrid P+E CPUs; credit:
 /// Xmarc / @recompdev). Set `LARP_MMCSS_RELAY=1` to opt into `avrt.dll`
 /// MMCSS `"Games"` registration.
 fn boost_mmcss_games() -> MmcssGuard {
+    pin_current_thread_to_pcores();
     static USE_MMCSS: OnceLock<bool> = OnceLock::new();
     let use_mmcss = *USE_MMCSS.get_or_init(|| match std::env::var("LARP_MMCSS_RELAY").ok().as_deref().map(str::trim) {
         Some("1" | "on" | "true" | "ON" | "TRUE") => true,

@@ -167,8 +167,11 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The target for scaling streaming categories. Use the explicit target when
-/// present. For an adapter under 10 GiB, otherwise use a third of the lesser
-/// of its dedicated memory and the current process budget, rounded to 64 KiB.
+/// present. For an adapter under 6.5 GiB (e.g. 6 GB RTX 3060 Laptop), use a
+/// quarter of the lesser of its dedicated memory and the current process
+/// budget (leaving room for fixed RT/DLSS/FG allocations so WDDM does not
+/// spill over PCIe). For 8 GB class adapters under 10 GiB, use a third,
+/// rounded to 64 KiB.
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
@@ -176,7 +179,13 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let effective = process_budget.min(physical);
+    let target = if physical < (6_500 << 20) {
+        (effective / 4).min(1_280 << 20)
+    } else {
+        effective / 3
+    };
+    target & !0xFFFF
 }
 
 /// The target the launch asked for (`larp run --stream-budget`) lowers
@@ -1881,6 +1890,8 @@ mod tests {
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
         assert_eq!(auto_category_target(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
         assert_eq!(auto_category_target(0, 6 << 30, 8 << 30), 2 << 30);
+        assert_eq!(auto_category_target(0, 5200 * MIB, 6 << 30), 1280 * MIB);
+        assert_eq!(auto_category_target(0, 4800 * MIB, 6 << 30), 1200 * MIB);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30), 0);
         assert_eq!(auto_category_target(0, 10 << 30, 10 << 30), 0);

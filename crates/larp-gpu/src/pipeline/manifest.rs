@@ -87,6 +87,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_WARM_MANIFEST_IGNORE_EXE",
+    "LARP_PCORE_AFFINITY",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
@@ -560,6 +562,15 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
 }
 
 fn exe_hash() -> io::Result<[u8; 32]> {
+    if std::env::var("LARP_WARM_MANIFEST_IGNORE_EXE")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| matches!(v, "1" | "on" | "true" | "ON" | "TRUE"))
+    {
+        tracing::info!("pipeline warm manifest: ignoring executable hash (LARP_WARM_MANIFEST_IGNORE_EXE=1)");
+        return Ok([0u8; 32]);
+    }
     let file = File::open(std::env::current_exe()?)?;
     let mut hash = blake3::Hasher::new();
     hash.update_reader(file)?;
