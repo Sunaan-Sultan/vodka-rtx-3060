@@ -14669,6 +14669,22 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::submitzones::report(frames);
+            #[cfg(pgo_gen)]
+            {
+                unsafe extern "C" {
+                    fn __llvm_profile_write_file() -> i32;
+                }
+                static PGO_REPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if draws > 1000.0 {
+                    let n = PGO_REPORTS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n % 4 == 0 {
+                        // SAFETY: symbol provided by LLVM profile runtime under -C profile-generate.
+                        let rc = unsafe { __llvm_profile_write_file() };
+                        tracing::info!(reports = n, rc, "PGO: flushed live gameplay profile to disk");
+                    }
+                }
+            }
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
