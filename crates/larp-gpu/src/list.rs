@@ -361,18 +361,38 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    // O(1) membership lookup for flights up to 256 lists (eliminates O(N^2) ran.contains).
+    let mut ran_bits = [0u64; 4];
+    let mut overflow = false;
+    for &idx in ran {
+        if idx < 256 {
+            ran_bits[idx >> 6] |= 1u64 << (idx & 63);
+        } else {
+            overflow = true;
+        }
+    }
+    let was_run = |i: usize| -> bool {
+        if i < 256 {
+            (ran_bits[i >> 6] & (1u64 << (i & 63))) != 0
+        } else if overflow {
+            ran.contains(&i)
+        } else {
+            false
+        }
+    };
+
+    let mut recycled_states = Vec::new();
+    let mut recycled_idle = Vec::new();
+
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
             state.clear();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < SPARE_STATES_MOST {
-                spare.push(state);
-            }
+            recycled_states.push(state);
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !was_run(i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
@@ -386,16 +406,32 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes; and its allocators' leases.
         host.release();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
-            if idle.0.len() == IDLE_MOST.0 {
-                IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
+        recycled_idle.push(Idle(host, bytes));
+    }
+
+    if !recycled_states.is_empty() {
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        for state in recycled_states {
+            if spare.len() >= SPARE_STATES_MOST {
+                break;
             }
-        } else {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            spare.push(state);
+        }
+    }
+
+    if !recycled_idle.is_empty() {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        for item in recycled_idle {
+            if idle.0.len() < IDLE_MOST.0 && idle.1 + item.1 <= IDLE_MOST.1 {
+                idle.1 += item.1;
+                idle.0.push(item);
+                if idle.0.len() == IDLE_MOST.0 {
+                    IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
+                }
+            } else {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            }
         }
     }
 }

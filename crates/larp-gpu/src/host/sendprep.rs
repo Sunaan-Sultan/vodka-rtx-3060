@@ -24,19 +24,29 @@ const OFF: u8 = 0;
 const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
+/// Effective high-performance logical thread count: on hybrid CPUs
+/// (e.g. 4P+8E = 16T), use the P-core thread count (8) so sendprep does not
+/// over-split submissions into 3 groups / 6-8 submits per frame.
+fn effective_threads() -> usize {
+    let pcores = super::hybrid_pcore_cpu_set_ids().len();
+    if pcores > 0 {
+        pcores
+    } else {
+        crate::host::effective_frame_threads()
+    }
+}
+
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Defaults to 512 on <=12T CPUs to avoid over-splitting into 6-8 submits/frame
-/// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// Defaults to 512 on <=12T CPUs (or hybrid CPUs with <=12 P-core threads)
+/// to avoid over-splitting into 6-8 submits/frame while CPU-bound, and 256
+/// on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
         std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or_else(|| {
-                let logical = crate::host::effective_frame_threads();
-                if logical <= 12 { 512 } else { 256 }
-            })
+            .unwrap_or_else(|| if effective_threads() <= 12 { 512 } else { 256 })
     })
 }
 
@@ -79,16 +89,12 @@ fn name(m: u8) -> &'static str {
 }
 
 /// `LARP_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
-/// Defaults to 2 on <=12T CPUs (cuts extra ExecuteCommandLists overhead while
-/// still overlapping GPU work) and 3 on >12T CPUs.
+/// Defaults to 2 on <=12T CPUs (or hybrid CPUs with <=12 P-core threads)
+/// to cut extra ExecuteCommandLists overhead while still overlapping GPU work.
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
-        let default = if crate::host::effective_frame_threads() <= 12 {
-            2usize
-        } else {
-            3usize
-        };
+        let default = if effective_threads() <= 12 { 2usize } else { 3usize };
         std::env::var("LARP_SEND_AS_PREPARED_PARTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())

@@ -5983,7 +5983,7 @@ impl Drop for MmcssGuard {
 /// Returns CPU Set IDs of the highest-efficiency-class (P-core) logical
 /// processors on hybrid CPUs (e.g. Intel 12th+ Gen 4P+8E). Returns an empty
 /// slice on homogeneous CPUs so nothing is constrained.
-fn hybrid_pcore_cpu_set_ids() -> &'static [u32] {
+pub(crate) fn hybrid_pcore_cpu_set_ids() -> &'static [u32] {
     static IDS: OnceLock<Vec<u32>> = OnceLock::new();
     IDS.get_or_init(|| {
         if on_wine() {
@@ -7447,7 +7447,7 @@ impl Host {
         copies: &[CopyUp<&ID3D12Resource>],
         prelude: Option<&mut PreludeSends>,
     ) -> bool {
-        if copies.len() < 64 || !heap_scatter_on() {
+        if copies.len() < 16 || !heap_scatter_on() {
             return false;
         }
         let dst = copies[0].to;
